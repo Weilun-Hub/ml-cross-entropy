@@ -127,7 +127,9 @@ def test_public_dispatch_forwards_vocab_options(monkeypatch):
     options = VocabParallelOptions(5, 12)
     calls = []
 
-    def backend(e, c, targets, ignore_index, c_grad_buffer, *, vocab_parallel_options):
+    def backend(
+        e, c, targets, ignore_index, c_grad_buffer, *, vocab_parallel_options, loss_mask=None
+    ):
         assert vocab_parallel_options is options
         calls.append(True)
         return torch.ones_like(targets, dtype=torch.float32)

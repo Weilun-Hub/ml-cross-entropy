@@ -66,6 +66,7 @@ def linear_cross_entropy(
     impl: str | LinearCrossEntropyImpl = LCE_IMPL_DEFAULT,
     vocab_parallel_options: VocabParallelOptions | None = None,
     c_grad_buffer: torch.Tensor | None = None,
+    loss_mask: torch.Tensor | None = None,
 ) -> torch.Tensor: ...
 
 
@@ -88,6 +89,7 @@ def linear_cross_entropy(
     impl: str | LinearCrossEntropyImpl = LCE_IMPL_DEFAULT,
     vocab_parallel_options: VocabParallelOptions | None = None,
     c_grad_buffer: torch.Tensor | None = None,
+    loss_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]: ...
 
 
@@ -110,6 +112,7 @@ def linear_cross_entropy(
     impl: str | LinearCrossEntropyImpl = LCE_IMPL_DEFAULT,
     vocab_parallel_options: VocabParallelOptions | None = None,
     c_grad_buffer: torch.Tensor | None = None,
+    loss_mask: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]: ...
 
 
@@ -135,9 +138,14 @@ def linear_cross_entropy(
     impl: str | LinearCrossEntropyImpl = LCE_IMPL_DEFAULT,
     vocab_parallel_options: VocabParallelOptions | None = None,
     c_grad_buffer: torch.Tensor | None = None,
+    loss_mask: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """
     :param vocab_parallel_options: Used to enable vocab parallelism.
+    :param loss_mask: Optional targets-shaped compute mask for torch_chunked_exact.
+        Only nonzero, non-ignored rows are projected; skipped losses are zero.
+        Numeric weights are not applied and the reduction denominator is unchanged.
+        Use reduction="none" to apply weighting and normalization in the caller.
     :param c_grad_buffer: Optional detached, contiguous CUDA FP32 or BF16 tensor matching c's
         shape and device. Requires c.requires_grad and CCE with accum_c_fp32=True
         (e.g. impl="cce_exact") and Triton >= 3.2, or impl="torch_chunked_exact"
@@ -154,6 +162,12 @@ def linear_cross_entropy(
         (default 1024); chunk logits are recomputed in backward.
     """
 
+    if (
+        loss_mask is not None
+        and (impl.name.lower() if isinstance(impl, LinearCrossEntropyImpl) else impl)
+        != "torch_chunked_exact"
+    ):
+        raise ValueError("loss_mask compaction is supported only by torch_chunked_exact")
     if not torch.is_grad_enabled():
         c_grad_buffer = None
 
@@ -237,6 +251,7 @@ def linear_cross_entropy(
             ignore_index,
             c_grad_buffer,
             vocab_parallel_options=vocab_parallel_options,
+            loss_mask=loss_mask,
         )
         lse = None
         if reduction == "sum":
@@ -306,6 +321,7 @@ class LinearCrossEntropy(nn.Module):
         targets: torch.Tensor,
         bias: torch.Tensor | None = None,
         c_grad_buffer: torch.Tensor | None = None,
+        loss_mask: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         return linear_cross_entropy(
             e,

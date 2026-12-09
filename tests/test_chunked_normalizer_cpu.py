@@ -111,3 +111,42 @@ def test_custom_autograd_plumbing_on_cpu(monkeypatch, save_normalizer, return_pr
     error = (e.grad.float() - reference_e.grad.float()).norm() / reference_e.grad.float().norm()
     assert error < 0.01
     assert e.grad[targets == -7].count_nonzero() == 0
+
+
+@pytest.mark.parametrize("save_normalizer", [False, True])
+@pytest.mark.parametrize("ignore_index", [-7, 3])
+@pytest.mark.parametrize("empty", [False, True])
+def test_sparse_compaction_preserves_ignored_rows_and_weights(
+    monkeypatch, save_normalizer, ignore_index, empty
+):
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    for name in (
+        "_loss",
+        "_loss_and_normalizer",
+        "_logit_gradient",
+        "_logit_gradient_from_normalizer",
+    ):
+        monkeypatch.setattr(chunked, name, getattr(chunked, name)._torchdynamo_orig_callable)
+    generator = torch.Generator().manual_seed(109)
+    e = (torch.randn(2, 4, 16, generator=generator) / 4).bfloat16().requires_grad_()
+    c = (torch.randn(97, 16, generator=generator) / 4).bfloat16()
+    targets = torch.tensor([[0, ignore_index, 42, 96], [7, 3, ignore_index, 20]])
+    mask = torch.tensor([[0.0, 1.0, 0.5, 0.0], [2.0, 1.0, 0.0, 0.25]])
+    if empty:
+        mask.zero_()
+    active = (mask != 0) & (targets != ignore_index)
+    reference_e = e.detach().clone().requires_grad_()
+    logits = F.linear(reference_e, c)
+    reference = F.cross_entropy(
+        logits.float().flatten(0, 1), targets.flatten(), ignore_index=ignore_index, reduction="none"
+    ).view_as(targets)
+    (reference * mask).sum().backward()
+    loss, predictions = chunked._apply_chunked(
+        e, c, targets, None, 3, ignore_index, True, save_normalizer, None, mask
+    )
+    torch.testing.assert_close(loss, reference.detach() * active, rtol=1e-3, atol=1e-3)
+    assert predictions[~active].eq(-1).all()
+    torch.testing.assert_close(predictions[active], logits.detach().argmax(-1)[active])
+    (loss * mask).sum().backward()
+    torch.testing.assert_close(e.grad, reference_e.grad, rtol=0.03, atol=5e-4)
+    assert e.grad[~active].count_nonzero() == 0

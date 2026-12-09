@@ -232,7 +232,7 @@ class _ChunkedExact(torch.autograd.Function):
                     fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp32(x, dz, dc)
                 del logits, dz
         options = ctx.vocab_parallel_options
-        if de is not None and options is not None and options.reduce_e_grad:
+        if de is not None and de.numel() and options is not None and options.reduce_e_grad:
             # SP callers disable this: their gather backward performs reduce-scatter.
             reduced_de = de.float()
             torch.distributed.all_reduce(reduced_de, group=options.group)
@@ -253,6 +253,7 @@ def chunked_linear_cross_entropy(
     *,
     return_predictions=False,
     vocab_parallel_options=None,
+    loss_mask=None,
 ):
     """Return unfiltered per-token CE, retaining only inputs for backward.
 
@@ -262,9 +263,15 @@ def chunked_linear_cross_entropy(
     The caller owns initialization/clearing of a supplied buffer. This backend
     supports first-order gradients only.
 
+    With loss_mask supplied, only nonzero-mask, non-ignored rows are projected.
+    Loss weighting remains with the caller; skipped losses/gradients are zero and
+    skipped prediction IDs are -1. Masks must describe the same gathered tokens
+    on every rank of a vocabulary-parallel group.
+
     With return_predictions=True, also return detached int64 argmax IDs with
     targets' shape, computed from the same logits before discarding each chunk.
-    Predictions include ignored tokens; metric masking belongs to the caller.
+    Without loss_mask, predictions include ignored tokens; metric masking belongs
+    to the caller.
     With vocab_parallel_options, classifier rows are a vocabulary shard and
     predictions are global IDs (ties choose the lowest ID). Normalization and
     optional embedding-gradient reduction use the supplied group. SP callers
@@ -314,10 +321,10 @@ def chunked_linear_cross_entropy(
             "c_grad_buffer must be a detached, contiguous CUDA FP32/BF16 classifier buffer; "
             "a BF16 buffer requires a BF16 classifier"
         )
-    loss, predictions = _ChunkedExact.apply(
-        e.contiguous().flatten(0, -2),
-        c.contiguous(),
-        targets.contiguous().flatten(),
+    return _apply_chunked(
+        e,
+        c,
+        targets,
         c_grad_buffer,
         chunk_size,
         ignore_index,
@@ -326,7 +333,49 @@ def chunked_linear_cross_entropy(
         and (e.requires_grad or c.requires_grad)
         and os.environ.get("CCE_SAVE_LOGSUMEXP", "0") == "1",
         vocab_parallel_options,
+        loss_mask,
     )
+
+
+def _apply_chunked(
+    e,
+    c,
+    targets,
+    buffer,
+    chunk_size,
+    ignore_index,
+    return_predictions,
+    save_logsumexp,
+    vocab_parallel_options,
+    loss_mask=None,
+):
+    """Select supervised rows and scatter outputs through differentiable indexing."""
+    flat_e = e.contiguous().flatten(0, -2)
+    flat_targets = targets.contiguous().flatten()
+    active = None
+    if loss_mask is not None:
+        if loss_mask.shape != targets.shape or loss_mask.device != targets.device:
+            raise ValueError("loss_mask must match targets' shape and device")
+        active = ((loss_mask.reshape(-1) != 0) & (flat_targets != ignore_index)).nonzero().flatten()
+        flat_e = flat_e.index_select(0, active)
+        flat_targets = flat_targets.index_select(0, active)
+    loss, predictions = _ChunkedExact.apply(
+        flat_e,
+        c.contiguous(),
+        flat_targets,
+        buffer,
+        chunk_size,
+        ignore_index,
+        return_predictions,
+        save_logsumexp,
+        vocab_parallel_options,
+    )
+    if active is not None:
+        loss = loss.new_zeros(targets.numel()).index_copy(0, active, loss)
+        if predictions is not None:
+            predictions = predictions.new_full((targets.numel(),), -1).index_copy(
+                0, active, predictions
+            )
     if return_predictions:
         return loss.reshape(targets.shape), predictions.reshape(targets.shape)
     return loss.reshape(targets.shape)
