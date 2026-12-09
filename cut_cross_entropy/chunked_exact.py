@@ -8,7 +8,6 @@ import torch.nn.functional as F
 from torch.autograd.function import once_differentiable
 
 FP32_DGRAD_SUPPORTED = True
-VOCAB_TILING_SUPPORTED = True
 
 
 def _dgrad_fp32_enabled():
@@ -18,17 +17,9 @@ def _dgrad_fp32_enabled():
     return value == "1"
 
 
-def _vocab_tile_size():
-    size = int(os.environ.get("CCE_VOCAB_TILE_SIZE", "0"))
-    if size not in (0, 128, 256, 512, 1024, 2048, 4096):
-        raise ValueError("CCE_VOCAB_TILE_SIZE must be 0,128,256,512,1024,2048,4096")
-    return size
-
-
 def validate_chunked_runtime(require_weight_grad=True):
     """Validate the optional APEX dependency and bounded workspace setting."""
     _dgrad_fp32_enabled()
-    _vocab_tile_size()
     chunk_size = int(os.environ.get("CCE_CHUNK_SIZE", "1024"))
     if chunk_size not in (256, 512, 1024, 2048, 4096, 8192, 16384):
         raise ValueError("CCE_CHUNK_SIZE must be one of 256,512,1024,2048,4096,8192,16384")
@@ -140,7 +131,6 @@ class _ChunkedExact(torch.autograd.Function):
     ):
         ctx.input_dtype = e.dtype
         ctx.dgrad_fp32 = _dgrad_fp32_enabled()
-        ctx.vocab_tile_size = _vocab_tile_size()
         # SP may supply an FP32 autograd carrier; forward values stay in model dtype.
         e = e.to(c.dtype)
         ctx.vocab_parallel_options = vocab_parallel_options
@@ -159,25 +149,6 @@ class _ChunkedExact(torch.autograd.Function):
         with torch.cuda.device(e.device), torch.autocast(device_type="cuda", enabled=False):
             for start in range(0, e.shape[0], chunk_size):
                 stop = min(start + chunk_size, e.shape[0])
-                if ctx.vocab_tile_size:
-                    from cut_cross_entropy.chunked_vocab import tiled_loss
-
-                    loss, row_max, log_sum_exp, prediction = tiled_loss(
-                        e[start:stop],
-                        c,
-                        targets[start:stop],
-                        ignore_index,
-                        vocab_parallel_options,
-                        return_predictions,
-                    )
-                    result[start:stop] = loss
-                    if normalizer is not None:
-                        normalizer[0, start:stop] = row_max
-                        normalizer[1, start:stop] = log_sum_exp
-                    if predictions is not None:
-                        predictions[start:stop] = prediction
-                    del loss, row_max, log_sum_exp, prediction
-                    continue
                 logits = F.linear(e[start:stop], c)
                 if vocab_parallel_options is not None:
                     loss, row_max, log_sum_exp, prediction = _vocab_parallel_loss(
@@ -237,32 +208,6 @@ class _ChunkedExact(torch.autograd.Function):
             for start in range(0, e.shape[0], ctx.chunk_size):
                 stop = min(start + ctx.chunk_size, e.shape[0])
                 x = e[start:stop]
-                if ctx.vocab_tile_size:
-                    from cut_cross_entropy.chunked_vocab import tiled_backward, tiled_loss
-
-                    if normalizer is None:
-                        _, row_max, log_sum_exp, _ = tiled_loss(
-                            x, c, targets[start:stop], ctx.ignore_index, ctx.vocab_parallel_options
-                        )
-                    else:
-                        row_max = normalizer[0, start:stop].clone()
-                        log_sum_exp = normalizer[1, start:stop].clone()
-                    tiled_backward(
-                        x,
-                        c,
-                        targets[start:stop],
-                        upstream[start:stop],
-                        row_max,
-                        log_sum_exp,
-                        ctx.ignore_index,
-                        ctx.vocab_parallel_options,
-                        ctx.vocab_tile_size,
-                        de[start:stop] if de is not None else None,
-                        dc,
-                        _logit_gradient_from_normalizer,
-                    )
-                    del row_max, log_sum_exp
-                    continue
                 logits = F.linear(x, c)
                 if ctx.vocab_parallel_options is not None:
                     options = ctx.vocab_parallel_options
@@ -345,12 +290,6 @@ def chunked_linear_cross_entropy(
     gradient once per backward; FP32 buffers are accumulated into directly.
     The caller owns initialization/clearing of a supplied buffer. This backend
     supports first-order gradients only.
-
-    CCE_VOCAB_TILE_SIZE=128/256/512/1024/2048/4096 enables fused vocabulary-tiled
-    forward projection/normalization and bounds backward logits to that many
-    vocabulary columns per token chunk. Default 0 retains the cuBLAS full-shard
-    path. Forward uses 128-column tiles and stores only per-tile row statistics;
-    backward accumulates vocabulary-tile contributions in FP32 before casting.
 
     CCE_DGRAD_FP32=1 accumulates hidden gradients in FP32, including TP reduction,
     before casting to the input dtype. The default 0 retains model-dtype storage.

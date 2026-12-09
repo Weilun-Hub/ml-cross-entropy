@@ -163,10 +163,6 @@ def linear_cross_entropy(
         CCE_DGRAD_FP32=1 enables FP32 hidden-gradient accumulation and TP reduction.
         FP32 hidden carriers are accepted in this mode for SP adapters; classifier
         dtype continues to determine forward projection precision.
-        CCE_VOCAB_TILE_SIZE=128/256/512/1024/2048/4096 enables fused vocabulary-tiled
-        forward normalization and bounds backward projection width; default 0
-        retains full local-vocabulary token chunks. This is independent of
-        CCE_CHUNK_SIZE, CCE_SAVE_LOGSUMEXP, and CCE_DGRAD_FP32.
     """
 
     if (

@@ -23,7 +23,6 @@ def _dgrad_kernel(
     BM: tl.constexpr,
     BH: tl.constexpr,
     BV: tl.constexpr,
-    ACCUMULATE: tl.constexpr,
 ):
     rows = (tl.program_id(0) * BM + tl.arange(0, BM)).to(tl.int64)
     cols = (tl.program_id(1) * BH + tl.arange(0, BH)).to(tl.int64)
@@ -42,12 +41,6 @@ def _dgrad_kernel(
             other=0,
         )
         accum = tl.dot(dz, w, accum)
-    if ACCUMULATE:
-        accum += tl.load(
-            OUT + rows[:, None] * O0 + cols[None, :] * O1,
-            (rows[:, None] < M) & (cols[None, :] < H),
-            other=0,
-        )
     tl.store(
         OUT + rows[:, None] * O0 + cols[None, :] * O1,
         accum,
@@ -55,9 +48,7 @@ def _dgrad_kernel(
     )
 
 
-def dgrad_fp32(
-    dz: torch.Tensor, weight: torch.Tensor, out: torch.Tensor, *, accumulate: bool = False
-) -> None:
+def dgrad_fp32(dz: torch.Tensor, weight: torch.Tensor, out: torch.Tensor) -> None:
     """Write dz @ weight directly to FP32 without a model-dtype intermediate."""
     if dz.shape[0] == 0:
         return
@@ -74,5 +65,4 @@ def dgrad_fp32(
         32,
         64,
         32,
-        accumulate,
     )
