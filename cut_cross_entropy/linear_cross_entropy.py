@@ -65,6 +65,7 @@ def linear_cross_entropy(
     filter_c_grad: bool = True,
     impl: str | LinearCrossEntropyImpl = LCE_IMPL_DEFAULT,
     vocab_parallel_options: VocabParallelOptions | None = None,
+    c_grad_buffer: torch.Tensor | None = None,
 ) -> torch.Tensor: ...
 
 
@@ -86,6 +87,7 @@ def linear_cross_entropy(
     filter_c_grad: bool = True,
     impl: str | LinearCrossEntropyImpl = LCE_IMPL_DEFAULT,
     vocab_parallel_options: VocabParallelOptions | None = None,
+    c_grad_buffer: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]: ...
 
 
@@ -107,6 +109,7 @@ def linear_cross_entropy(
     filter_c_grad: bool = True,
     impl: str | LinearCrossEntropyImpl = LCE_IMPL_DEFAULT,
     vocab_parallel_options: VocabParallelOptions | None = None,
+    c_grad_buffer: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]: ...
 
 
@@ -131,9 +134,28 @@ def linear_cross_entropy(
     filter_c_grad: bool = True,
     impl: str | LinearCrossEntropyImpl = LCE_IMPL_DEFAULT,
     vocab_parallel_options: VocabParallelOptions | None = None,
+    c_grad_buffer: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """
-    :param vocab_parallel_options: Used to enable vocab parallelism."""
+    :param vocab_parallel_options: Used to enable vocab parallelism.
+    :param c_grad_buffer: Optional detached, contiguous CUDA FP32 or BF16 tensor matching c's
+        shape and device. Requires c.requires_grad and CCE with accum_c_fp32=True
+        (e.g. impl="cce_exact") and Triton >= 3.2, or impl="torch_chunked_exact"
+        with the optional APEX FP32 wgrad extension. BF16 buffers require BF16 c.
+        Backward adds the completed FP32 classifier gradient to a BF16 buffer once
+        per call, rounding on storage. It returns a zero gradient for c, preserving
+        autograd hooks. The caller owns buffer initialization and clearing.
+        Ignored under no_grad. Chunked BF16-buffer execution needs a temporary FP32
+        classifier gradient; FP32-buffer execution accumulates directly.
+    :param impl: "torch_chunked_exact" uses bounded token chunks and unfiltered
+        cuBLAS/APEX gradients; CCE filter/accumulation knobs are ignored. It requires
+        CUDA BF16/FP16 inputs, no bias/softcap/shift/LSE and supports
+        first-order gradients only. CCE_CHUNK_SIZE selects 256/512/1024/2048/4096/8192/16384 tokens
+        (default 1024); chunk logits are recomputed in backward.
+    """
+
+    if not torch.is_grad_enabled():
+        c_grad_buffer = None
 
     if is_torch_greater_or_equal_2_5():
         maybe_tensor_inputs = dict(e=e, targets=targets)
@@ -199,8 +221,31 @@ def linear_cross_entropy(
             **cce_opts,
             vocab_parallel_options=vocab_parallel_options,
             return_lse=return_lse,
+            c_grad_buffer=c_grad_buffer,
         )
+    elif impl == "torch_chunked_exact":
+        from cut_cross_entropy.chunked_exact import chunked_linear_cross_entropy
+
+        if bias is not None or softcap is not None or shift != 0 or return_lse:
+            raise ValueError("torch_chunked_exact requires no bias, softcap, shift, or LSE")
+        if reduction not in ("none", "sum", "mean"):
+            raise ValueError(f"Unsupported reduction: {reduction}")
+        loss = chunked_linear_cross_entropy(
+            e,
+            c,
+            targets,
+            ignore_index,
+            c_grad_buffer,
+            vocab_parallel_options=vocab_parallel_options,
+        )
+        lse = None
+        if reduction == "sum":
+            loss = loss.sum()
+        elif reduction == "mean":
+            loss = loss.sum() / (targets != ignore_index).sum()
     elif impl == "torch_compile":
+        if c_grad_buffer is not None:
+            raise ValueError("c_grad_buffer is only supported by the CCE implementation.")
         loss, lse = torch_compile_linear_cross_entropy(
             e,
             c,
@@ -260,6 +305,7 @@ class LinearCrossEntropy(nn.Module):
         c: torch.Tensor,
         targets: torch.Tensor,
         bias: torch.Tensor | None = None,
+        c_grad_buffer: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         return linear_cross_entropy(
             e,
@@ -277,4 +323,5 @@ class LinearCrossEntropy(nn.Module):
             filter_c_grad=self.filter_c_grad,
             impl=self.impl,
             return_lse=self.return_lse,
+            c_grad_buffer=c_grad_buffer,
         )

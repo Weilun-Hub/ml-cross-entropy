@@ -9,6 +9,7 @@ from cut_cross_entropy.cce_backward import cce_backward_kernel
 from cut_cross_entropy.cce_lse_forward import cce_lse_forward_kernel
 from cut_cross_entropy.constants import IGNORE_INDEX
 from cut_cross_entropy.doc import CCE_OPTS_DOC, LINEAR_CROSS_ENTROPY_DOC, add_doc_start
+from cut_cross_entropy.tl_utils import is_triton_greater_or_equal_3_2_0
 from cut_cross_entropy.utils import (
     TensorInfo,
     _build_flat_valids,
@@ -37,6 +38,7 @@ class CCEParams:
     filter_c_grad: bool
     vocab_parallel_options: VocabParallelOptions | None
     return_lse: bool
+    c_grad_buffer: torch.Tensor | None = None
 
 
 @torch.compile(fullgraph=True)
@@ -66,6 +68,8 @@ class LinearCrossEntropyFunction(torch.autograd.Function):
 
         e_info = TensorInfo(e.dtype, e.requires_grad)
         c_info = TensorInfo(c.dtype, c.requires_grad)
+        if params.c_grad_buffer is not None:
+            c_info = TensorInfo(dtype=torch.float32, requires_grad=True)
 
         bias_info = None
         if bias is not None:
@@ -160,12 +164,12 @@ class LinearCrossEntropyFunction(torch.autograd.Function):
             grad_scale = 1.0
         elif reduction == "none":
             grad_scale = 1.0
-            grad_out = grad_out.view(-1)
+            grad_out = grad_out.reshape(-1)
         else:
             raise ValueError(f"Unknown reduction {reduction}")
 
         if grad_lse_out is not None:
-            grad_lse_out = grad_lse_out.view(-1)
+            grad_lse_out = grad_lse_out.reshape(-1)
 
         reduce_e_grad = False
         pg = None
@@ -211,6 +215,14 @@ class LinearCrossEntropyFunction(torch.autograd.Function):
             pg=pg,
         )
 
+        if params.c_grad_buffer is not None:
+            assert dc is not None and dc.dtype == torch.float32
+            # Keep the buffer in params, not saved_tensors: shared-buffer mutations
+            # between forwards/backwards are intentional. Saved inputs retain their
+            # normal autograd version checks.
+            params.c_grad_buffer.add_(dc)
+            dc = torch.zeros_like(c)
+
         return de, dc, dbias, None
 
 
@@ -253,7 +265,34 @@ def cce_linear_cross_entropy(
     filter_e_grad: bool = True,
     filter_c_grad: bool = True,
     vocab_parallel_options: VocabParallelOptions | None = None,
+    c_grad_buffer: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    if not torch.is_grad_enabled():
+        c_grad_buffer = None
+    if c_grad_buffer is not None:
+        if not accum_c_fp32:
+            raise ValueError("c_grad_buffer requires accum_c_fp32=True (e.g. impl='cce_exact').")
+        if not c.requires_grad:
+            raise ValueError("c_grad_buffer requires c.requires_grad=True.")
+        if not isinstance(c_grad_buffer, torch.Tensor):
+            raise ValueError("c_grad_buffer must be a torch.Tensor.")
+        if c_grad_buffer.requires_grad:
+            raise ValueError("c_grad_buffer must be detached (requires_grad=False).")
+        if not c_grad_buffer.is_cuda:
+            raise ValueError("c_grad_buffer must be a CUDA tensor.")
+        if c_grad_buffer.device != c.device:
+            raise ValueError("c_grad_buffer must be on the same device as c.")
+        if c_grad_buffer.shape != c.shape:
+            raise ValueError("c_grad_buffer must have the same shape as c.")
+        if c_grad_buffer.dtype not in (torch.float32, torch.bfloat16):
+            raise ValueError("c_grad_buffer must have dtype torch.float32 or torch.bfloat16.")
+        if c_grad_buffer.dtype == torch.bfloat16 and c.dtype != torch.bfloat16:
+            raise ValueError("A BF16 c_grad_buffer requires a BF16 classifier.")
+        if not c_grad_buffer.is_contiguous():
+            raise ValueError("c_grad_buffer must be contiguous.")
+        if not is_triton_greater_or_equal_3_2_0():
+            raise ValueError("c_grad_buffer requires Triton >= 3.2 for FP32 accumulation.")
+
     assert e.size()[0:-1] == targets.size()
     assert e.size(-1) == c.size(1)
     if not torch.cuda.is_bf16_supported():
@@ -293,6 +332,7 @@ def cce_linear_cross_entropy(
         filter_c_grad=filter_c_grad and filter_eps is not None,
         vocab_parallel_options=vocab_parallel_options,
         return_lse=return_lse,
+        c_grad_buffer=c_grad_buffer,
     )
 
     return linear_cross_entropy_apply(e, c, bias, cce_params)

@@ -14,6 +14,7 @@ class LinearCrossEntropyImpl(enum.IntEnum):
     CCE_EXACT = auto()
     CCE_KAHAN_FULL_C_FULL_E = auto()
     CCE_KAHAN_FULL = auto()
+    TORCH_CHUNKED_EXACT = auto()
 
 
 class CCEPreset(TypedDict):
@@ -26,7 +27,9 @@ class CCEPreset(TypedDict):
 
 class CCEPresets:
     names: set[str] = set(
-        v.name.lower() for v in LinearCrossEntropyImpl if v.name.lower() != "torch_compile"
+        v.name.lower()
+        for v in LinearCrossEntropyImpl
+        if v.name.lower() not in ("torch_compile", "torch_chunked_exact")
     )
 
     @classmethod
