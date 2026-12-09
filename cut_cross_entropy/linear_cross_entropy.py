@@ -160,6 +160,9 @@ def linear_cross_entropy(
         CUDA BF16/FP16 inputs, no bias/softcap/shift/LSE and supports
         first-order gradients only. CCE_CHUNK_SIZE selects 256/512/1024/2048/4096/8192/16384 tokens
         (default 1024); chunk logits are recomputed in backward.
+        CCE_DGRAD_FP32=1 enables FP32 hidden-gradient accumulation and TP reduction.
+        FP32 hidden carriers are accepted in this mode for SP adapters; classifier
+        dtype continues to determine forward projection precision.
     """
 
     if (
@@ -171,13 +174,23 @@ def linear_cross_entropy(
     if not torch.is_grad_enabled():
         c_grad_buffer = None
 
+    fp32_carrier = False
+    if (
+        impl.name.lower() if isinstance(impl, LinearCrossEntropyImpl) else impl
+    ) == "torch_chunked_exact":
+        from cut_cross_entropy.chunked_exact import _dgrad_fp32_enabled
+
+        fp32_carrier = _dgrad_fp32_enabled() and e.dtype == torch.float32
+
     if is_torch_greater_or_equal_2_5():
         maybe_tensor_inputs = dict(e=e, targets=targets)
         for k, v in maybe_tensor_inputs.items():
             if isinstance(v, torch.distributed.tensor.DTensor):
                 raise ValueError(is_d_tensor_error_message.format(name=k))
 
-        c = maybe_type_as(to_full_tensor(c), e)
+        c = to_full_tensor(c)
+        if not fp32_carrier:
+            c = maybe_type_as(c, e)
         bias = maybe_type_as(to_full_tensor(bias), e)
 
     if isinstance(impl, LinearCrossEntropyImpl):

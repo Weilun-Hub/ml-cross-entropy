@@ -7,9 +7,19 @@ import torch
 import torch.nn.functional as F
 from torch.autograd.function import once_differentiable
 
+FP32_DGRAD_SUPPORTED = True
+
+
+def _dgrad_fp32_enabled():
+    value = os.environ.get("CCE_DGRAD_FP32", "0")
+    if value not in ("0", "1"):
+        raise ValueError("CCE_DGRAD_FP32 must be 0 or 1")
+    return value == "1"
+
 
 def validate_chunked_runtime(require_weight_grad=True):
     """Validate the optional APEX dependency and bounded workspace setting."""
+    _dgrad_fp32_enabled()
     chunk_size = int(os.environ.get("CCE_CHUNK_SIZE", "1024"))
     if chunk_size not in (256, 512, 1024, 2048, 4096, 8192, 16384):
         raise ValueError("CCE_CHUNK_SIZE must be one of 256,512,1024,2048,4096,8192,16384")
@@ -119,6 +129,10 @@ class _ChunkedExact(torch.autograd.Function):
         save_logsumexp,
         vocab_parallel_options,
     ):
+        ctx.input_dtype = e.dtype
+        ctx.dgrad_fp32 = _dgrad_fp32_enabled()
+        # SP may supply an FP32 autograd carrier; forward values stay in model dtype.
+        e = e.to(c.dtype)
         ctx.vocab_parallel_options = vocab_parallel_options
         ctx.buffer = buffer
         ctx.chunk_size = chunk_size
@@ -174,7 +188,11 @@ class _ChunkedExact(torch.autograd.Function):
     def backward(ctx, upstream, _prediction_grad):
         e, c, targets, normalizer = ctx.saved_tensors
         upstream = upstream.reshape(-1).contiguous()
-        de = torch.empty_like(e) if ctx.needs_input_grad[0] else None
+        de = (
+            torch.empty_like(e, dtype=torch.float32 if ctx.dgrad_fp32 else e.dtype)
+            if ctx.needs_input_grad[0]
+            else None
+        )
         dc = None
         if ctx.needs_input_grad[1]:
             import fused_weight_gradient_mlp_cuda
@@ -227,7 +245,15 @@ class _ChunkedExact(torch.autograd.Function):
                         normalizer[1, start:stop].clone(),
                     )
                 if de is not None:
-                    torch.mm(dz, c, out=de[start:stop])
+                    if ctx.dgrad_fp32:
+                        if dz.is_cuda:
+                            from cut_cross_entropy.chunked_dgrad import dgrad_fp32
+
+                            dgrad_fp32(dz, c, de[start:stop])
+                        else:
+                            torch.mm(dz.float(), c.float(), out=de[start:stop])
+                    else:
+                        torch.mm(dz, c, out=de[start:stop])
                 if dc is not None:
                     fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp32(x, dz, dc)
                 del logits, dz
@@ -236,7 +262,9 @@ class _ChunkedExact(torch.autograd.Function):
             # SP callers disable this: their gather backward performs reduce-scatter.
             reduced_de = de.float()
             torch.distributed.all_reduce(reduced_de, group=options.group)
-            de = reduced_de.to(e.dtype)
+            de = reduced_de
+        if de is not None:
+            de = de.to(ctx.input_dtype)
         if dc is not None:
             if ctx.buffer is not None and dc is not ctx.buffer:
                 ctx.buffer.add_(dc)
@@ -263,6 +291,11 @@ def chunked_linear_cross_entropy(
     The caller owns initialization/clearing of a supplied buffer. This backend
     supports first-order gradients only.
 
+    CCE_DGRAD_FP32=1 accumulates hidden gradients in FP32, including TP reduction,
+    before casting to the input dtype. The default 0 retains model-dtype storage.
+    SP adapters may pass FP32 hidden carriers (holding BF16/FP16 values) so the
+    gradient remains FP32 until their reduce-scatter. Forward math uses c.dtype.
+
     With loss_mask supplied, only nonzero-mask, non-ignored rows are projected.
     Loss weighting remains with the caller; skipped losses/gradients are zero and
     skipped prediction IDs are -1. Masks must describe the same gathered tokens
@@ -281,11 +314,12 @@ def chunked_linear_cross_entropy(
     costs eight bytes per token. The default 0 preserves recomputed normalization;
     set it to 1 to select saved normalizers.
     """
+    fp32_carrier = _dgrad_fp32_enabled() and e.dtype == torch.float32
     if (
         e.ndim < 2
         or not e.is_cuda
-        or e.dtype not in (torch.bfloat16, torch.float16)
-        or c.dtype != e.dtype
+        or c.dtype not in (torch.bfloat16, torch.float16)
+        or (c.dtype != e.dtype and not fp32_carrier)
         or c.device != e.device
         or targets.device != e.device
         or targets.dtype != torch.int64
