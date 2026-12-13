@@ -116,7 +116,16 @@ def _cce_lse_forward_kernel(
         neg_correct_logit_ptrs = tl.broadcast_to(
             neg_correct_logit_ptrs[:, None], (BLOCK_B, BLOCK_V)
         )
-        tl.store(neg_correct_logit_ptrs, -logits, mask=this_targets[:, None] == offs_v[None, :])
+        # V+1 denotes a target owned by another vocabulary-parallel rank. It
+        # can coincide with a padded column in the final tile, whose logit is
+        # -inf. Such ranks must retain their zero contribution. Bound token
+        # rows as well so padded rows cannot write past NegCorrectLogit.
+        target_mask = (
+            (this_targets[:, None] == offs_v[None, :])
+            & (offs_v[None, :] < V)
+            & (offs_b[:, None] < B)
+        )
+        tl.store(neg_correct_logit_ptrs, -logits, mask=target_mask)
     else:
         offs_b = (pid_b * BLOCK_B + tl.arange(0, BLOCK_B)).to(tl.int64)
 
