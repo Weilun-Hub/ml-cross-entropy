@@ -150,3 +150,57 @@ def test_sparse_compaction_preserves_ignored_rows_and_weights(
     (loss * mask).sum().backward()
     torch.testing.assert_close(e.grad, reference_e.grad, rtol=0.03, atol=5e-4)
     assert e.grad[~active].count_nonzero() == 0
+
+
+@pytest.mark.parametrize("save", [False, True])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_fp32_logits_replay_keeps_operand_dtype(monkeypatch, save, enabled):
+    from types import SimpleNamespace
+    import sys
+
+    monkeypatch.setenv("CCE_FP32_LOGITS", str(int(enabled)))
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    for name in ("_loss", "_loss_and_normalizer", "_logit_gradient", "_logit_gradient_from_normalizer"):
+        monkeypatch.setattr(chunked, name, getattr(chunked, name)._torchdynamo_orig_callable)
+
+    calls = []
+    mm = torch.mm
+    def mock_mm(a, b, **kwargs):
+        if "out_dtype" in kwargs:
+            assert kwargs["out_dtype"] == torch.float32
+            assert a.dtype == b.dtype == torch.bfloat16
+            calls.append(a.shape[0])
+            return mm(a.float(), b.float())
+        return mm(a, b, **kwargs)
+
+    def accumulate(x, dz, buf):
+        assert x.dtype == dz.dtype == torch.bfloat16
+        buf.add_(dz.float().T @ x.float())
+
+    monkeypatch.setattr(torch, "mm", mock_mm)
+    monkeypatch.setitem(sys.modules, "fused_weight_gradient_mlp_cuda",
+                        SimpleNamespace(wgrad_gemm_accum_fp32=accumulate))
+    rng = torch.Generator().manual_seed(31)
+    x = torch.randn(7, 16, generator=rng).bfloat16().requires_grad_()
+    w = torch.randn(23, 16, generator=rng).bfloat16().requires_grad_()
+    buf = torch.ones_like(w, dtype=torch.float32)
+    labels = torch.arange(7)
+    upstream = torch.linspace(0.25, 1, 7)
+    loss, pred = chunked._ChunkedExact.apply(x, w, labels, buf, 3, -7, True, save, None)
+    monkeypatch.setenv("CCE_FP32_LOGITS", str(int(not enabled)))
+    loss.backward(upstream)
+    logits = F.linear(x.detach().float(), w.detach().float())
+    if not enabled:
+        logits = logits.bfloat16().float()
+    torch.testing.assert_close(loss, F.cross_entropy(logits, labels, reduction="none"), atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(pred, logits.argmax(1))
+    dz = ((logits.softmax(1) - F.one_hot(labels, 23)) * upstream[:, None]).bfloat16()
+    torch.testing.assert_close(x.grad, dz @ w.detach())
+    torch.testing.assert_close(buf, 1 + dz.float().T @ x.detach().float(), atol=1e-5, rtol=1e-5)
+    assert calls == ([3, 3, 1] * 2 if enabled else [])
+
+
+def test_invalid_fp32_logits(monkeypatch):
+    monkeypatch.setenv("CCE_FP32_LOGITS", "yes")
+    with pytest.raises(ValueError, match="CCE_FP32_LOGITS"):
+        chunked.validate_chunked_runtime(False)

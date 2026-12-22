@@ -8,8 +8,24 @@ import torch.nn.functional as F
 from torch.autograd.function import once_differentiable
 
 
+def _fp32_logits_enabled():
+    flag = os.environ.get("CCE_FP32_LOGITS", "0")
+    if flag not in ("0", "1"):
+        raise ValueError("CCE_FP32_LOGITS must be 0 or 1")
+    return flag == "1"
+
+
+def _project(x, weight, fp32_logits):
+    if fp32_logits:
+        # Keep low-precision operands. Casting the result of F.linear would
+        # already have lost the low bits of the projection.
+        return torch.mm(x, weight.T, out_dtype=torch.float32)
+    return F.linear(x, weight)
+
+
 def validate_chunked_runtime(require_weight_grad=True):
     """Validate the optional APEX dependency and bounded workspace setting."""
+    _fp32_logits_enabled()
     chunk_size = int(os.environ.get("CCE_CHUNK_SIZE", "1024"))
     if chunk_size not in (256, 512, 1024, 2048, 4096, 8192, 16384):
         raise ValueError("CCE_CHUNK_SIZE must be one of 256,512,1024,2048,4096,8192,16384")
@@ -45,23 +61,25 @@ def _loss_and_normalizer(logits, targets, ignore_index):
 
 
 @torch.compile(fullgraph=True, dynamic=True)
-def _logit_gradient(logits, targets, upstream, ignore_index):
+def _logit_gradient(logits, targets, upstream, ignore_index, grad_dtype=None):
     torch._dynamo.mark_static(logits, 1)
     probabilities = logits.float().softmax(-1)
     columns = torch.arange(logits.shape[-1], device=logits.device)
     gradient = probabilities - (targets[:, None] == columns[None, :]).to(probabilities.dtype)
     gradient = gradient * upstream[:, None]
-    return torch.where(targets[:, None] != ignore_index, gradient, 0).to(logits.dtype)
+    return torch.where(targets[:, None] != ignore_index, gradient, 0).to(grad_dtype if grad_dtype is not None else logits.dtype)
 
 
 @torch.compile(fullgraph=True, dynamic=True)
-def _logit_gradient_from_normalizer(logits, targets, upstream, ignore_index, row_max, log_sum_exp):
+def _logit_gradient_from_normalizer(
+    logits, targets, upstream, ignore_index, row_max, log_sum_exp, grad_dtype=None
+):
     torch._dynamo.mark_static(logits, 1)
     probabilities = ((logits.float() - row_max[:, None]) - log_sum_exp[:, None]).exp()
     columns = torch.arange(logits.shape[-1], device=logits.device)
     target_mask = (targets[:, None] == columns[None, :]).to(probabilities.dtype)
     gradient = (probabilities - target_mask) * upstream[:, None]
-    return torch.where(targets[:, None] != ignore_index, gradient, 0).to(logits.dtype)
+    return torch.where(targets[:, None] != ignore_index, gradient, 0).to(grad_dtype if grad_dtype is not None else logits.dtype)
 
 
 def _vocab_parallel_loss(logits, targets, ignore_index, options, return_predictions=False):
@@ -120,6 +138,7 @@ class _ChunkedExact(torch.autograd.Function):
         vocab_parallel_options,
     ):
         ctx.vocab_parallel_options = vocab_parallel_options
+        ctx.fp32_logits = _fp32_logits_enabled()
         ctx.buffer = buffer
         ctx.chunk_size = chunk_size
         ctx.ignore_index = ignore_index
@@ -135,7 +154,7 @@ class _ChunkedExact(torch.autograd.Function):
         with torch.cuda.device(e.device), torch.autocast(device_type="cuda", enabled=False):
             for start in range(0, e.shape[0], chunk_size):
                 stop = min(start + chunk_size, e.shape[0])
-                logits = F.linear(e[start:stop], c)
+                logits = _project(e[start:stop], c, ctx.fp32_logits)
                 if vocab_parallel_options is not None:
                     loss, row_max, log_sum_exp, prediction = _vocab_parallel_loss(
                         logits,
@@ -190,7 +209,7 @@ class _ChunkedExact(torch.autograd.Function):
             for start in range(0, e.shape[0], ctx.chunk_size):
                 stop = min(start + ctx.chunk_size, e.shape[0])
                 x = e[start:stop]
-                logits = F.linear(x, c)
+                logits = _project(x, c, ctx.fp32_logits)
                 if ctx.vocab_parallel_options is not None:
                     options = ctx.vocab_parallel_options
                     if normalizer is None:
@@ -207,11 +226,12 @@ class _ChunkedExact(torch.autograd.Function):
                         -1,
                         row_max,
                         log_sum_exp,
+                        e.dtype,
                     )
                     del row_max, log_sum_exp
                 elif normalizer is None:
                     dz = _logit_gradient(
-                        logits, targets[start:stop], upstream[start:stop], ctx.ignore_index
+                        logits, targets[start:stop], upstream[start:stop], ctx.ignore_index, e.dtype
                     )
                 else:
                     # Do not specialize the compiled pointwise kernel on the
@@ -225,6 +245,7 @@ class _ChunkedExact(torch.autograd.Function):
                         ctx.ignore_index,
                         normalizer[0, start:stop].clone(),
                         normalizer[1, start:stop].clone(),
+                        e.dtype,
                     )
                 if de is not None:
                     torch.mm(dz, c, out=de[start:stop])
@@ -257,7 +278,10 @@ def chunked_linear_cross_entropy(
 ):
     """Return unfiltered per-token CE, retaining only inputs for backward.
 
-    Recompute BF16/FP16 logits per token chunk in backward. APEX accumulates
+    CCE_FP32_LOGITS=1 requests FP32 GEMM output for forward and backward
+    replay while keeping dlogits in the input dtype. Default logits match
+    the BF16/FP16 inputs. Requires CUDA torch.mm out_dtype support when enabled.
+    APEX accumulates
     classifier gradients in FP32. A BF16 buffer receives the completed FP32
     gradient once per backward; FP32 buffers are accumulated into directly.
     The caller owns initialization/clearing of a supplied buffer. This backend
