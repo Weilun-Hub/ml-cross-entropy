@@ -15,6 +15,17 @@ def _fp32_logits_enabled():
     return flag == "1"
 
 
+def _fp32_target_grad_enabled():
+    flag = os.environ.get("CCE_FP32_TARGET_GRAD", "0")
+    if flag not in ("0", "1"):
+        raise ValueError("CCE_FP32_TARGET_GRAD must be 0 or 1")
+    if flag == "1" and (
+        not _fp32_logits_enabled() or os.environ.get("CCE_SAVE_LOGSUMEXP") != "1"
+    ):
+        raise ValueError("CCE_FP32_TARGET_GRAD requires CCE_FP32_LOGITS=1 and CCE_SAVE_LOGSUMEXP=1")
+    return flag == "1"
+
+
 def _project(x, weight, fp32_logits):
     if fp32_logits:
         # Keep low-precision operands. Casting the result of F.linear would
@@ -26,6 +37,7 @@ def _project(x, weight, fp32_logits):
 def validate_chunked_runtime(require_weight_grad=True):
     """Validate the optional APEX dependency and bounded workspace setting."""
     _fp32_logits_enabled()
+    _fp32_target_grad_enabled()
     chunk_size = int(os.environ.get("CCE_CHUNK_SIZE", "1024"))
     if chunk_size not in (256, 512, 1024, 2048, 4096, 8192, 16384):
         raise ValueError("CCE_CHUNK_SIZE must be one of 256,512,1024,2048,4096,8192,16384")
@@ -139,6 +151,9 @@ class _ChunkedExact(torch.autograd.Function):
     ):
         ctx.vocab_parallel_options = vocab_parallel_options
         ctx.fp32_logits = _fp32_logits_enabled()
+        ctx.fp32_target_grad = _fp32_target_grad_enabled()
+        if ctx.fp32_target_grad and (e.dtype != torch.bfloat16 or vocab_parallel_options is not None):
+            raise ValueError("CCE_FP32_TARGET_GRAD requires BF16 and an unsharded vocabulary")
         ctx.buffer = buffer
         ctx.chunk_size = chunk_size
         ctx.ignore_index = ignore_index
@@ -247,11 +262,32 @@ class _ChunkedExact(torch.autograd.Function):
                         normalizer[1, start:stop].clone(),
                         e.dtype,
                     )
+                if ctx.fp32_target_grad:
+                    # Only the target column needs a residual. Reuse the split
+                    # normalizer and subtract the actual rounded GEMM operand.
+                    labels = targets[start:stop]
+                    ignored = labels == ctx.ignore_index
+                    ids = labels.masked_fill(ignored, 0)
+                    selected = logits.gather(1, ids[:, None]).squeeze(1)
+                    log_p = (selected - normalizer[0, start:stop]) - normalizer[1, start:stop]
+                    exact = (log_p.exp() - 1) * upstream[start:stop]
+                    rounded = dz.gather(1, ids[:, None]).squeeze(1).float()
+                    delta = (exact - rounded).masked_fill_(ignored, 0)[:, None]
+                del logits
                 if de is not None:
-                    torch.mm(dz, c, out=de[start:stop])
+                    if ctx.fp32_target_grad:
+                        hidden = torch.mm(dz, c, out_dtype=torch.float32)
+                        hidden.addcmul_(delta, c.index_select(0, ids).float())
+                        de[start:stop].copy_(hidden)
+                        del hidden
+                    else:
+                        torch.mm(dz, c, out=de[start:stop])
                 if dc is not None:
                     fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp32(x, dz, dc)
-                del logits, dz
+                    if ctx.fp32_target_grad:
+                        # Repeated labels must accumulate into the same FP32 row.
+                        dc.index_add_(0, ids, x.float() * delta)
+                del dz
         options = ctx.vocab_parallel_options
         if de is not None and de.numel() and options is not None and options.reduce_e_grad:
             # SP callers disable this: their gather backward performs reduce-scatter.
@@ -281,6 +317,10 @@ def chunked_linear_cross_entropy(
     CCE_FP32_LOGITS=1 requests FP32 GEMM output for forward and backward
     replay while keeping dlogits in the input dtype. Default logits match
     the BF16/FP16 inputs. Requires CUDA torch.mm out_dtype support when enabled.
+    CCE_FP32_TARGET_GRAD=1 corrects BF16 target rounding in both gradients
+    before the final cast. Requires FP32 logits, saved normalizers and an
+    unsharded BF16 head. CUDA index_add_ can vary in low bits for repeated
+    labels when deterministic algorithms are disabled. Defaults to 0.
     APEX accumulates
     classifier gradients in FP32. A BF16 buffer receives the completed FP32
     gradient once per backward; FP32 buffers are accumulated into directly.
